@@ -463,7 +463,7 @@ class MeanVc2Engine(private val modelsDir: File) {
         }
         val scaled = FloatArray(melFrames.size) { (melFrames[it] + 1f) / 2f }
         val vocos = requireNotNull(vocosSession) { "Engine not loaded" }
-        val wav: FloatArray
+        var wav = FloatArray(0)
         val melTensor = floatTensor(env, scaled, 1, 80, totalFrames.toLong())
         try {
             vocos.run(mapOf("mel" to melTensor)).useOrt { result ->
