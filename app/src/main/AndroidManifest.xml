@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application
+        android:allowBackup="true"
+        android:label="VoiceChanger"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.VoiceChanger"
+        android:usesCleartextTraffic="false">
+        <!-- Framework mic drawable as the launcher icon: this is a Step 1
+             build and no icon assets are committed. A proper adaptive icon
+             is a later polish item. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:icon="@android:drawable/ic_btn_speak_now"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
