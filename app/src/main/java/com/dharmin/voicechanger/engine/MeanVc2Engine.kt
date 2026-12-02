@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -59,6 +60,10 @@ class MeanVc2Engine(private val modelsDir: File) {
         private const val WAV_OVERLAP = 160
         private const val ODE_STEPS = 2
         private const val ORT_THREADS = 2
+        // Trailing-silence trim (see trimTrailingSilence): below quiet
+        // speech, above typical phone-mic room tone.
+        private const val SILENCE_THRESHOLD = 0.01f // ~-40 dBFS
+        private const val SILENCE_MARGIN_SAMPLES = 1600 // 100 ms kept past the last audible sample
     }
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
@@ -163,23 +168,47 @@ class MeanVc2Engine(private val modelsDir: File) {
      * Convert a whole recording (16 kHz mono, [-1, 1]) in 160 ms chunks
      * and return the converted audio in the same format. [onProgress]
      * gets 0..1 as chunks are consumed.
+     *
+     * Trailing near-silence is trimmed first (see
+     * [trimTrailingSilence]): the DiT is a generative model, so 1-2 s
+     * of room tone at the end of a recording does not come out silent -
+     * it comes out as an audible robotic hum. The flush itself only
+     * emits ~140 ms (one 12-frame DiT step plus the held-back
+     * 160-sample vocoder tail) and already matches the upstream
+     * reference exactly, so a long robotic tail is the input's
+     * trailing silence, not the flush.
      */
     fun convert(samples: FloatArray, onProgress: (Float) -> Unit = {}): FloatArray {
         reset()
+        val input = trimTrailingSilence(samples)
         val parts = ArrayList<FloatArray>()
         var pos = 0
-        while (pos < samples.size) {
-            val end = min(pos + CHUNK_SAMPLES, samples.size)
-            val chunk = samples.copyOfRange(pos, end)
+        while (pos < input.size) {
+            val end = min(pos + CHUNK_SAMPLES, input.size)
+            val chunk = input.copyOfRange(pos, end)
             pos = end
             val out = process(chunk)
             if (out.isNotEmpty()) parts.add(out)
-            onProgress(pos.toFloat() / samples.size)
+            onProgress(pos.toFloat() / input.size)
         }
         val tail = flush()
         if (tail.isNotEmpty()) parts.add(tail)
         onProgress(1f)
         return concat(parts)
+    }
+
+    /**
+     * Drop trailing samples below [SILENCE_THRESHOLD], keeping
+     * [SILENCE_MARGIN_SAMPLES] past the last audible sample so a fading
+     * word ending is never clipped. Returns the input unchanged when
+     * there is no trailing silence to drop. A fully-silent recording
+     * is cut to the first ~100 ms (it has no speech to convert).
+     */
+    private fun trimTrailingSilence(samples: FloatArray): FloatArray {
+        var last = samples.size - 1
+        while (last >= 0 && abs(samples[last]) < SILENCE_THRESHOLD) last--
+        val keep = min(samples.size, last + 1 + SILENCE_MARGIN_SAMPLES)
+        return if (keep < samples.size) samples.copyOfRange(0, keep) else samples
     }
 
     /**
