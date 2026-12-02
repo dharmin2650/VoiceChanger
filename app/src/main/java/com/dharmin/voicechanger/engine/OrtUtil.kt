@@ -1,7 +1,7 @@
 package com.dharmin.voicechanger.engine
 
 import ai.onnxruntime.OnnxTensor
-import ai.onnxruntime.OnnxTensorInfo
+import ai.onnxruntime.TensorInfo
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import java.io.File
@@ -41,13 +41,13 @@ internal fun readFloats(tensor: OnnxTensor): FloatArray {
 }
 
 internal fun tensorShape(tensor: OnnxTensor): LongArray =
-    (tensor.info as OnnxTensorInfo).shape
+    (tensor.info as TensorInfo).shape
 
 internal fun newOrtSession(env: OrtEnvironment, modelFile: File, threads: Int): OrtSession {
     val options = OrtSession.SessionOptions()
-    options.intraOpNumThreads = threads
-    options.interOpNumThreads = 1
-    options.executionMode = OrtSession.SessionOptions.ExecutionMode.ORT_SEQUENTIAL
-    options.optimizationLevel = OrtSession.SessionOptions.OptLevel.ORT_ENABLE_ALL
+    options.setIntraOpNumThreads(threads)
+    options.setInterOpNumThreads(1)
+    options.setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+    options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
     return env.createSession(modelFile.absolutePath, options)
 }
