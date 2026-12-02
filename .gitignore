@@ -1,0 +1,20 @@
+*.iml
+.gradle
+/local.properties
+/.idea/
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+*.apk
+*.aab
+# Model binaries and reference audio are downloaded at runtime, never committed.
+*.onnx
+*.opus
+*.wav
+*.mp3
+*.m4b
+*.ogg
+/models/
