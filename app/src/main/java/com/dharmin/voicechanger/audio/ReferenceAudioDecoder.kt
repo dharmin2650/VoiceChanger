@@ -67,13 +67,13 @@ object ReferenceAudioDecoder {
 
         val codec = MediaCodec.createDecoderByType(mime)
         val collected = GrowableShorts()
+        val maxMonoSamples = MAX_SOURCE_SAMPLES
         try {
             codec.configure(extractor.getTrackFormat(trackIndex), null, null, 0)
             codec.start()
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            val maxMonoSamples = MAX_SOURCE_SAMPLES
             while (!outputDone && collected.size < maxMonoSamples) {
                 if (!inputDone) {
                     val inIndex = codec.dequeueInputBuffer(10_000)
