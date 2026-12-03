@@ -1,66 +1,82 @@
 package com.dharmin.voicechanger.engine
 
 /**
- * Pinned MeanVC2 model files from kiarina/MeanVC2-ONNX on Hugging Face.
+ * Pinned kNN-VC model files from voiceclonnx/knn-vc on Hugging Face.
  *
- * Pinned commit 2db97430c6e315a819daa30e255e14615205a3d1 (repo state at
- * 2026-10-20, verified via the Hugging Face API on 2026-12-02). File
- * names, sizes and sha256 values are copied from the repo's manifest.json
- * at that commit. Download URLs are
- * https://huggingface.co/kiarina/MeanVC2-ONNX/resolve/<commit>/<name> —
+ * Pinned revision 8a57475cf4cf6ef9322fab6efc6954daf3d6d9e7 (repo HEAD at
+ * 2026-12-03, verified via the Hugging Face API the same day: the file
+ * sizes below match the API exactly, and the sha256 values are the
+ * hashes of the files downloaded at that revision). Download URLs are
+ * https://huggingface.co/voiceclonnx/knn-vc/resolve/<revision>/<name> —
  * never an unpinned `main` link, so a later repo change cannot silently
  * swap the weights under the app.
  *
- * Licenses (from the same manifest): conversion graphs Apache-2.0;
- * speaker/ (the speaker encoder) CC-BY-SA-3.0.
+ * Licenses: MIT (weights: bshall/knn-vc + Microsoft WavLM).
+ *
+ * This replaced MeanVC2 (Dec 2026): its content path is an
+ * English/Chinese ASR encoder, so Gujarati words came out robotic.
+ * kNN-VC has no recogniser — it matches sounds directly — and the PC
+ * listening test proved it on Gujarati (median F0 106 -> 182 Hz,
+ * energy contour r = 0.899, judged good by the user).
+ *
+ * THE VOCODER DEFECT: the stock `hifigan_knnvc_q8.onnx` export builds
+ * the generator with upsample strides (8, 8, 2, 2) = 256x, but the
+ * checkpoint was trained with upstream (10, 8, 2, 2) = 320x, hop 320.
+ * Shipping the stock file makes output 1.25x fast and chipmunk-pitched
+ * (verified). The app therefore downloads the stock file, verifies its
+ * sha256, and [VocoderPatch] repairs it in place to
+ * `hifigan_knnvc_q8_fixed320.onnx` (first ConvTranspose stride 8 -> 10,
+ * pads [6, 6] -> [5, 5]); the repaired file's sha256 is verified before
+ * it is kept. [KnnVcEngine] also runs a 100-frame shape check at load
+ * time (32,000 samples out) as a final guard. The stock file is deleted
+ * after patching — only the repaired file is ever loaded.
  */
 object ModelFiles {
 
-    const val REPO = "kiarina/MeanVC2-ONNX"
-    const val COMMIT = "2db97430c6e315a819daa30e255e14615205a3d1"
+    const val REPO = "voiceclonnx/knn-vc"
+    const val COMMIT = "8a57475cf4cf6ef9322fab6efc6954daf3d6d9e7"
 
     private const val BASE_URL =
-        "https://huggingface.co/kiarina/MeanVC2-ONNX/resolve/$COMMIT/"
+        "https://huggingface.co/voiceclonnx/knn-vc/resolve/$COMMIT/"
 
-    data class ModelFile(val name: String, val sizeBytes: Long, val sha256: String) {
+    data class ModelFile(
+        val name: String,
+        val sizeBytes: Long,
+        val sha256: String,
+        /** When set, this file is downloaded first and patched into [name]. */
+        val stock: ModelFile? = null
+    ) {
         val url: String get() = BASE_URL + name
     }
 
-    // Call-time graphs. fbank and gtm are fp32-only; asr/dit/vocos use
-    // the int8 exports (~56 MB total for a call).
-    val FBANK = ModelFile(
-        "fbank.onnx", 908339,
-        "ecbe193170abe98a8c0ba9299e8fe21b418145aca924e351c667b9257c3e28c8"
-    )
-    val ASR_INT8 = ModelFile(
-        "asr.int8.onnx", 28_655_587,
-        "553869e3159af4497582072e66f09c16032a3b98ac2bad5c195b7443627616be"
-    )
-    val DIT_INT8 = ModelFile(
-        "dit.int8.onnx", 13_849_138,
-        "52ac682ed1790b196333d1dbf99fa2806b6c52076c85e438c9dede968572675a"
-    )
-    val VOCOS_INT8 = ModelFile(
-        "vocos.int8.onnx", 12_998_461,
-        "a0dbd4c83708f6e787ceebf1c1b0833398dbdea6af770887d27b19119bba2e16"
-    )
-    val GTM = ModelFile(
-        "gtm.onnx", 17_441_893,
-        "f03ff1e9da3c373445f7518fa36fc99980fe4326447235fa89ea1923f57ee224"
+    // WavLM-Large layer-6 feature extractor, int8. Runs once per
+    // reference clip (to build its feature bank) and once per source
+    // recording (to extract its features).
+    val WAVLM_Q8 = ModelFile(
+        "wavlm_layer6_q8.onnx", 102_208_980,
+        "b16c392b7402ca3065970a580bbda9ef5e29221c0ddc1267720e1f1e20a55a5f"
     )
 
-    // Reference-voice setup only: the speaker encoder runs ONCE per
-    // reference voice and produces a 256-dim embedding (~1 KB) that is
-    // cached. It is never run per conversion.
-    val SPEAKER_INT8 = ModelFile(
-        "speaker/speaker.int8.onnx", 387_106_790,
-        "ccd31b45eb2162937b94921d6e64fdd2cf5bf77193ad6f738e85f06a914a95ca"
+    // Stock HiFi-GAN export (256x — BROKEN, see above). Downloaded only
+    // to be patched; never loaded by the engine.
+    val HIFIGAN_Q8_STOCK = ModelFile(
+        "hifigan_knnvc_q8.onnx", 26_276_028,
+        "93fe768fd462739ff3bc956245664a3bb038eb450317284abab4af0795ce7e43"
     )
 
-    val ALL: List<ModelFile> =
-        listOf(FBANK, ASR_INT8, DIT_INT8, VOCOS_INT8, GTM, SPEAKER_INT8)
+    // Repaired HiFi-GAN (320x) — the file the engine loads. Same byte
+    // length as the stock file: the patch rewrites three varint bytes
+    // in place. sha256 verified against the repair done with the `onnx`
+    // library in the sandbox (byte-identical result).
+    val HIFIGAN_FIXED = ModelFile(
+        "hifigan_knnvc_q8_fixed320.onnx", 26_276_028,
+        "3c7f8423fd99ee2b7673601a6d0ed3cf301be6d07895aaede6481baf8f9dbf17",
+        stock = HIFIGAN_Q8_STOCK
+    )
 
-    /** 460,960,208 bytes (~461 MB) — almost all of it the speaker encoder. */
+    val ALL: List<ModelFile> = listOf(WAVLM_Q8, HIFIGAN_FIXED)
+
+    /** 128,485,008 bytes (~128 MB) — down from MeanVC2's ~461 MB. */
     val TOTAL_BYTES: Long = ALL.sumOf { it.sizeBytes }
 
     // Built-in Female fallback reference: a public-domain LibriVox
