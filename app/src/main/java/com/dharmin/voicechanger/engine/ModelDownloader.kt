@@ -247,7 +247,7 @@ class ModelDownloader(private val context: Context) {
                         }
                         append = true
                     }
-                    HttpURLConnection.HTTP_REQUESTED_RANGE_NOT_SATISFIABLE -> {
+                    416 -> { // HTTP 416 Requested Range Not Satisfiable (no such constant in HttpURLConnection)
                         // Our partial is past the end of the file
                         // (e.g. stale tmp): discard and restart cleanly.
                         if (existing > 0L) {
