@@ -1,22 +1,25 @@
 # Reference voices
 
-VoiceChanger converts to a target voice using a short reference clip
-(3–20 seconds of clear speech). A speaker encoder turns the clip into a
-256-dim embedding once; the embedding (~1 KB) is cached and the encoder
-is never re-run per conversion.
+VoiceChanger converts to a target voice using a reference clip of
+clear speech (at least 3 seconds; up to 2 minutes are kept — longer
+is better, quality keeps improving up to ~5 minutes). The clip's
+WavLM layer-6 features are computed once and cached as a feature
+bank on disk; the bank is never recomputed per conversion.
 
 **Consent rule:** reference voices must be used only with the speaker's
 consent, never to impersonate someone.
 
 ## Female — the user's own clip (primary)
 
-The user sends his own female voice clip (a WhatsApp voice note,
-`.opus`, mono, 48 kHz, ~34 seconds). It is **not** in this repo — a real
-person's voice recording stays in the user's files. In the app: Voice
-setup → Female → "Pick a clip", choose the `.opus` / `.m4a` / `.wav`
-file. The app decodes it to 16 kHz mono (Android
-MediaExtractor/MediaCodec handles Opus) and uses the first ~15–20
-seconds for the embedding.
+The user sends his own female voice clips (WhatsApp voice notes,
+`.opus`, mono, 48 kHz — a 34.5 s clip and a 59.5 s clip, ~94 s total).
+They are **not** in this repo — a real person's voice recordings stay
+in the user's files. In the app: Voice setup → Female → "Pick a clip",
+choose the `.opus` / `.m4a` / `.wav` file. The app decodes it to
+16 kHz mono (Android MediaExtractor/MediaCodec handles Opus) and
+builds the feature bank from it. To use both clips as one voice, pick
+the longer one — or, for the best matches, a single longer recording
+of the same voice.
 
 ## Female — built-in fallback (public domain)
 
@@ -32,12 +35,12 @@ Used only when no custom female reference is set.
   https://librivox.app/book/1480 and
   https://archive.org/details/pride_prejudice_krs_librivox).
 - **File:** 64 kbps MP3, 4:44. The app downloads it on demand, decodes
-  it, and computes the embedding once.
+  it, and builds the feature bank once (capped at 2 minutes).
 
 ## Male — the user's own voice (primary)
 
 Recorded in the app: Voice setup → Male → "Record my voice" (20
-seconds of clear speech). The embedding is computed once and cached.
+seconds of clear speech). The feature bank is built once and cached.
 
 ## Male — public-domain alternative (not wired in)
 
