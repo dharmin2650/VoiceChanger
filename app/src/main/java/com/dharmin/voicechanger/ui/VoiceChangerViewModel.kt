@@ -12,7 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.dharmin.voicechanger.audio.AudioPlayer
 import com.dharmin.voicechanger.audio.AudioRecorder
 import com.dharmin.voicechanger.audio.WavFile
-import com.dharmin.voicechanger.engine.MeanVc2Engine
+import com.dharmin.voicechanger.engine.KnnVcEngine
 import com.dharmin.voicechanger.engine.ModelDownloader
 import com.dharmin.voicechanger.engine.ModelFiles
 import com.dharmin.voicechanger.engine.TargetGender
@@ -65,8 +65,8 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
 
     private val context = application.applicationContext
     private val downloader = ModelDownloader(context)
-    private val references = VoiceReferences(context, downloader.modelsDir)
-    private val engine = MeanVc2Engine(downloader.modelsDir)
+    private val engine = KnnVcEngine(downloader.modelsDir)
+    private val references = VoiceReferences(context, engine)
     // The tick callback runs on the recorder thread; updating a
     // StateFlow from there is thread-safe.
     private val recorder = AudioRecorder { seconds ->
@@ -78,7 +78,6 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     private var recordingJob: Job? = null
-    private var engineLoaded = false
 
     init {
         player.onFinished = {
@@ -104,6 +103,9 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
 
     private fun checkModels() {
         viewModelScope.launch(Dispatchers.IO) {
+            // Drop the dead MeanVC2 files (~461 MB) left over from before
+            // the kNN-VC swap, before deciding what still needs downloading.
+            downloader.deleteLegacyMeanVc2Files()
             val present = downloader.allModelsPresent()
             _uiState.update {
                 it.copy(
@@ -123,7 +125,7 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
             _uiState.update {
                 it.copy(
                     modelsState = ModelsState.NeedsWifi,
-                    status = "Connect to Wi-Fi to download the models (~461 MB)."
+                    status = "Connect to Wi-Fi to download the models (~128 MB)."
                 )
             }
             return
@@ -171,7 +173,7 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
             _uiState.value.modelsState != ModelsState.Ready
         ) {
             _uiState.update {
-                it.copy(status = "Download the models first — the Male reference needs the speaker encoder.")
+                it.copy(status = "Download the models first — the Male reference needs the voice models.")
             }
             return
         }
@@ -218,7 +220,7 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
         when (purpose) {
             RecordingPurpose.Normal -> {
                 val wav = WavFile.read(file)
-                val seconds = wav.samples.size / MeanVc2Engine.SAMPLE_RATE
+                val seconds = wav.samples.size / KnnVcEngine.SAMPLE_RATE
                 _uiState.update {
                     it.copy(
                         originalFile = file,
@@ -232,7 +234,7 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
                 _uiState.update {
                     it.copy(
                         maleStatus = VoiceStatus.Working,
-                        status = "Computing your voice embedding…"
+                        status = "Building your voice bank…"
                     )
                 }
                 viewModelScope.launch(Dispatchers.Default) {
@@ -272,11 +274,11 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
             _uiState.update { it.copy(status = "Download the models first.") }
             return
         }
-        val embedding = when (state.targetGender) {
-            TargetGender.FEMALE -> references.femaleEmbedding()
-            TargetGender.MALE -> references.maleEmbedding()
+        val bank = when (state.targetGender) {
+            TargetGender.FEMALE -> references.femaleBank()
+            TargetGender.MALE -> references.maleBank()
         }
-        if (embedding == null) {
+        if (bank == null) {
             _uiState.update {
                 it.copy(
                     status = if (state.targetGender == TargetGender.FEMALE) {
@@ -293,20 +295,15 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
         }
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                if (!engineLoaded) {
-                    engine.load()
-                    engineLoaded = true
-                }
                 val samples = withContext(Dispatchers.IO) {
                     WavFile.read(original).samples
                 }
-                engine.setTarget(embedding)
-                val converted = engine.convert(samples) { progress ->
+                val converted = engine.convert(samples, bank) { progress ->
                     _uiState.update { it.copy(convertProgress = progress) }
                 }
                 val outFile = File(context.filesDir, "converted.wav")
                 withContext(Dispatchers.IO) {
-                    WavFile.write(outFile, converted, MeanVc2Engine.SAMPLE_RATE)
+                    WavFile.write(outFile, converted, KnnVcEngine.SAMPLE_RATE)
                 }
                 _uiState.update {
                     it.copy(
@@ -386,7 +383,7 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
     fun setCustomReference(gender: TargetGender, uri: Uri) {
         if (_uiState.value.modelsState != ModelsState.Ready) {
             _uiState.update {
-                it.copy(status = "Download the models first — a reference needs the speaker encoder.")
+                it.copy(status = "Download the models first — a reference needs the voice models.")
             }
             return
         }
@@ -394,12 +391,12 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
             if (gender == TargetGender.FEMALE) {
                 it.copy(
                     femaleStatus = VoiceStatus.Working,
-                    status = "Computing the Female voice embedding… (one-time)"
+                    status = "Building the Female voice bank… (one-time)"
                 )
             } else {
                 it.copy(
                     maleStatus = VoiceStatus.Working,
-                    status = "Computing the Male voice embedding… (one-time)"
+                    status = "Building the Male voice bank… (one-time)"
                 )
             }
         }
@@ -430,7 +427,7 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
     fun useFallbackFemale() {
         if (_uiState.value.modelsState != ModelsState.Ready) {
             _uiState.update {
-                it.copy(status = "Download the models first — the built-in voice needs the speaker encoder.")
+                it.copy(status = "Download the models first — the built-in voice needs the voice models.")
             }
             return
         }
