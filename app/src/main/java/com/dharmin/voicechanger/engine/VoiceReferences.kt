@@ -5,35 +5,53 @@ import android.net.Uri
 import com.dharmin.voicechanger.audio.ReferenceAudioDecoder
 import com.dharmin.voicechanger.audio.WavFile
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
  * Manages target-voice references: Female and Male.
  *
  * - Female: the user's own clip (picked from the phone, decoded to
- *   16 kHz mono, embedding computed once and cached) — or, as a fallback
- *   only, a public-domain LibriVox recording (see REFERENCE_VOICES.md).
+ *   16 kHz mono — or, as a fallback only, a public-domain LibriVox
+ *   recording, see REFERENCE_VOICES.md).
  * - Male: the user's own voice recording (recorded in the app, 20 s).
  *
- * Embeddings are stored as raw 256-float little-endian files (~1 KB)
- * under files/embeddings/. The 387 MB speaker encoder runs once per
- * reference voice, never per conversion. Reference voices must be used
- * only with the speaker's consent, never to impersonate someone.
+ * kNN-VC has no speaker encoder and no embedding. Instead, each
+ * reference clip is turned into a [FeatureBank] once — its WavLM
+ * layer-6 features, silence-trimmed — and the bank is cached to disk
+ * under files/banks/. The bank IS the voice: conversion matches every
+ * source frame against it. It is never recomputed per conversion.
+ * A longer bank matches better (quality keeps improving up to ~5 min
+ * of reference), so clips are kept up to [MAX_REFERENCE_SECONDS]
+ * instead of the old 20 s embedding cap.
+ *
+ * The bank is built with the shared [KnnVcEngine] (its WavLM session);
+ * building a bank needs the models downloaded first.
+ *
+ * Reference voices must be used only with the speaker's consent, never
+ * to impersonate someone.
  */
 /** The two target voices the app converts to. */
 enum class TargetGender {
     FEMALE, MALE
 }
 
-class VoiceReferences(private val context: Context, private val modelsDir: File) {
+class VoiceReferences(
+    private val context: Context,
+    private val engine: KnnVcEngine
+) {
 
     private val prefs =
         context.getSharedPreferences("voice_references", Context.MODE_PRIVATE)
-    private val embeddingsDir = File(context.filesDir, "embeddings").apply { mkdirs() }
+    private val banksDir = File(context.filesDir, "banks").apply { mkdirs() }
     private val referencesDir = File(context.filesDir, "references").apply { mkdirs() }
-    private val speakerEncoder = SpeakerEncoder(modelsDir)
     private val downloader = ModelDownloader(context)
+
+    init {
+        // One-time migration from the MeanVC2 build (Dec 2026): the old
+        // 256-dim embedding files are useless to kNN-VC — a bank must be
+        // rebuilt from the original clip. Delete them so nothing can
+        // mistake them for a ready reference.
+        deleteLegacyEmbeddings()
+    }
 
     // --- Status ---
 
@@ -45,34 +63,39 @@ class VoiceReferences(private val context: Context, private val modelsDir: File)
 
     fun maleLabel(): String = prefs.getString(KEY_MALE_LABEL, "") ?: ""
 
-    fun femaleEmbedding(): FloatArray? = when (femaleSource()) {
-        SOURCE_CUSTOM -> loadEmbedding(FEMALE_FILE)
-        SOURCE_FALLBACK -> loadEmbedding(FALLBACK_FILE)
+    fun femaleBank(): FeatureBank? = when (femaleSource()) {
+        SOURCE_CUSTOM -> FeatureBank.load(File(banksDir, FEMALE_FILE))
+        SOURCE_FALLBACK -> FeatureBank.load(File(banksDir, FALLBACK_FILE))
         else -> null
     }
 
-    fun maleEmbedding(): FloatArray? =
-        if (maleSource() == SOURCE_CUSTOM) loadEmbedding(MALE_FILE) else null
+    fun maleBank(): FeatureBank? =
+        if (maleSource() == SOURCE_CUSTOM) {
+            FeatureBank.load(File(banksDir, MALE_FILE))
+        } else {
+            null
+        }
 
-    fun hasFemaleReference(): Boolean = femaleEmbedding() != null
+    fun hasFemaleReference(): Boolean = femaleBank() != null
 
-    fun hasMaleReference(): Boolean = maleEmbedding() != null
+    fun hasMaleReference(): Boolean = maleBank() != null
 
     // --- Setup (blocking; call from Dispatchers.IO / Dispatchers.Default) ---
 
     /**
      * Use a clip picked from the phone (.opus / .m4a / .wav) as the
-     * Female or Male reference. Decodes to 16 kHz mono, takes the first
-     * ~20 s, computes the embedding once and caches it.
+     * Female or Male reference. Decodes to 16 kHz mono, trims silence
+     * from both ends, keeps up to [MAX_REFERENCE_SECONDS], extracts
+     * WavLM features once and caches the bank.
      */
     fun setCustomReference(gender: TargetGender, uri: Uri, label: String) {
         val samples = ReferenceAudioDecoder.decodeToMono16k(context, uri)
-        require(samples.size >= 3 * MeanVc2Engine.SAMPLE_RATE) {
+        require(samples.size >= 3 * KnnVcEngine.SAMPLE_RATE) {
             "Reference clip is too short — record at least 3 seconds of clear speech"
         }
-        val embedding = speakerEncoder.computeEmbedding(samples)
+        val bank = buildBank(samples)
         val file = if (gender == TargetGender.FEMALE) FEMALE_FILE else MALE_FILE
-        saveEmbedding(file, embedding)
+        FeatureBank.save(File(banksDir, file), bank)
         prefs.edit()
             .putString(keySource(gender), SOURCE_CUSTOM)
             .putString(keyLabel(gender), label)
@@ -85,17 +108,16 @@ class VoiceReferences(private val context: Context, private val modelsDir: File)
      */
     fun setMaleFromRecording(wavFile: File) {
         val wav = WavFile.read(wavFile)
-        val samples16k = if (wav.sampleRate == MeanVc2Engine.SAMPLE_RATE) {
+        val samples16k = if (wav.sampleRate == KnnVcEngine.SAMPLE_RATE) {
             wav.samples
         } else {
             WavFile.resampleTo16k(wav.samples, wav.sampleRate)
         }
-        require(samples16k.size >= 3 * MeanVc2Engine.SAMPLE_RATE) {
+        require(samples16k.size >= 3 * KnnVcEngine.SAMPLE_RATE) {
             "Recording is too short — record at least 3 seconds of clear speech"
         }
-        val capped = samples16k.take(MAX_REFERENCE_SAMPLES).toFloatArray()
-        val embedding = speakerEncoder.computeEmbedding(capped)
-        saveEmbedding(MALE_FILE, embedding)
+        val bank = buildBank(samples16k)
+        FeatureBank.save(File(banksDir, MALE_FILE), bank)
         prefs.edit()
             .putString(KEY_MALE_SOURCE, SOURCE_CUSTOM)
             .putString(KEY_MALE_LABEL, "My voice (recorded)")
@@ -104,21 +126,21 @@ class VoiceReferences(private val context: Context, private val modelsDir: File)
 
     /**
      * Download the built-in public-domain female reference (LibriVox,
-     * see REFERENCE_VOICES.md) and compute its embedding, but only when
-     * no female reference is set yet. Returns true when the fallback
-     * embedding is ready.
+     * see REFERENCE_VOICES.md) and build its bank, but only when no
+     * female reference is set yet. Returns true when the fallback bank
+     * is ready.
      */
     fun ensureFallbackFemale(): Boolean {
         if (hasFemaleReference()) return true
-        if (loadEmbedding(FALLBACK_FILE) != null) {
+        if (FeatureBank.load(File(banksDir, FALLBACK_FILE)) != null) {
             prefs.edit().putString(KEY_FEMALE_SOURCE, SOURCE_FALLBACK).apply()
             return true
         }
         val clipFile = File(referencesDir, ModelFiles.FALLBACK_FEMALE_FILE_NAME)
         downloader.downloadFile(ModelFiles.FALLBACK_FEMALE_URL, clipFile, null)
         val samples = ReferenceAudioDecoder.decodeFileToMono16k(clipFile)
-        val embedding = speakerEncoder.computeEmbedding(samples)
-        saveEmbedding(FALLBACK_FILE, embedding)
+        val bank = buildBank(samples)
+        FeatureBank.save(File(banksDir, FALLBACK_FILE), bank)
         prefs.edit()
             .putString(KEY_FEMALE_SOURCE, SOURCE_FALLBACK)
             .putString(
@@ -131,14 +153,14 @@ class VoiceReferences(private val context: Context, private val modelsDir: File)
 
     fun clearReference(gender: TargetGender) {
         if (gender == TargetGender.FEMALE) {
-            File(embeddingsDir, FEMALE_FILE).delete()
-            File(embeddingsDir, FALLBACK_FILE).delete()
+            File(banksDir, FEMALE_FILE).delete()
+            File(banksDir, FALLBACK_FILE).delete()
             prefs.edit()
                 .putString(KEY_FEMALE_SOURCE, SOURCE_NONE)
                 .putString(KEY_FEMALE_LABEL, "")
                 .apply()
         } else {
-            File(embeddingsDir, MALE_FILE).delete()
+            File(banksDir, MALE_FILE).delete()
             prefs.edit()
                 .putString(KEY_MALE_SOURCE, SOURCE_NONE)
                 .putString(KEY_MALE_LABEL, "")
@@ -146,22 +168,49 @@ class VoiceReferences(private val context: Context, private val modelsDir: File)
         }
     }
 
-    // --- Embedding storage (raw 256 x float32 LE, 1024 bytes) ---
-
-    private fun saveEmbedding(name: String, embedding: FloatArray) {
-        require(embedding.size == 256) { "Embedding must be 256 floats" }
-        val buffer = ByteBuffer.allocate(1024).order(ByteOrder.LITTLE_ENDIAN)
-        embedding.forEach { buffer.putFloat(it) }
-        File(embeddingsDir, name).writeBytes(buffer.array())
+    /**
+     * Build a feature bank from 16 kHz mono samples: trim silence from
+     * both ends, cap the length, then extract WavLM features in 30 s
+     * chunks and concatenate. Chunking keeps peak memory bounded for
+     * long references (a 120 s clip is ~6,000 frames); bank frames are
+     * matched independently, so the chunk joins do not affect matching.
+     * The source recording in [KnnVcEngine.convert] is deliberately
+     * NOT chunked — it runs whole-file, exactly as the verified PC
+     * test ran it.
+     */
+    private fun buildBank(samples: FloatArray): FeatureBank {
+        val trimmed = engine.trimReferenceSilence(samples)
+        val capped = if (trimmed.size > MAX_REFERENCE_SAMPLES) {
+            trimmed.copyOf(MAX_REFERENCE_SAMPLES)
+        } else {
+            trimmed
+        }
+        val chunkSamples = BANK_CHUNK_SECONDS * KnnVcEngine.SAMPLE_RATE
+        val frames = ArrayList<FloatArray>()
+        var pos = 0
+        while (pos < capped.size) {
+            val end = minOf(pos + chunkSamples, capped.size)
+            frames.addAll(engine.extractFeatures(capped.copyOfRange(pos, end)))
+            pos = end
+        }
+        require(frames.isNotEmpty()) {
+            "Could not extract voice features from this clip"
+        }
+        val data = FloatArray(frames.size * KnnVcEngine.FEATURE_DIM)
+        for (f in frames.indices) {
+            frames[f].copyInto(data, f * KnnVcEngine.FEATURE_DIM)
+        }
+        return FeatureBank(frames.size, KnnVcEngine.FEATURE_DIM, data)
     }
 
-    private fun loadEmbedding(name: String): FloatArray? {
-        val file = File(embeddingsDir, name)
-        if (!file.exists() || file.length() != 1024L) return null
-        val buffer = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
-        val floats = FloatArray(256)
-        buffer.asFloatBuffer().get(floats)
-        return floats
+    /** Delete the MeanVC2 embedding files (see init). */
+    private fun deleteLegacyEmbeddings() {
+        val embeddingsDir = File(context.filesDir, "embeddings")
+        if (!embeddingsDir.exists()) return
+        for (name in listOf("female.emb", "male.emb", "fallback_female.emb")) {
+            File(embeddingsDir, name).delete()
+        }
+        embeddingsDir.delete() // succeeds only once it is empty
     }
 
     private fun keySource(gender: TargetGender): String =
@@ -180,11 +229,16 @@ class VoiceReferences(private val context: Context, private val modelsDir: File)
         private const val KEY_MALE_SOURCE = "male_source"
         private const val KEY_MALE_LABEL = "male_label"
 
-        private const val FEMALE_FILE = "female.emb"
-        private const val MALE_FILE = "male.emb"
-        private const val FALLBACK_FILE = "fallback_female.emb"
+        private const val FEMALE_FILE = "female.bank"
+        private const val MALE_FILE = "male.bank"
+        private const val FALLBACK_FILE = "fallback_female.bank"
 
-        /** Speaker encoder is validated on 3–20 s references. */
-        private const val MAX_REFERENCE_SAMPLES = 20 * MeanVc2Engine.SAMPLE_RATE
+        /** Banks keep up to 2 minutes of reference (longer = better matches). */
+        private const val MAX_REFERENCE_SECONDS = 120
+        private const val MAX_REFERENCE_SAMPLES =
+            MAX_REFERENCE_SECONDS * KnnVcEngine.SAMPLE_RATE
+
+        /** Feature extraction runs in 30 s chunks while building a bank. */
+        private const val BANK_CHUNK_SECONDS = 30
     }
 }
