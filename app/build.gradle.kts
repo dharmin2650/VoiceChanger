@@ -72,10 +72,11 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     // ONNX Runtime Android, PINNED to 1.32.0 (latest on Maven Central,
-    // published 2026-11-14). Do NOT float this version: the MeanVC2 int8
-    // graphs shift measurably between ORT versions (about 5 dB LSD
-    // between 1.28 and 1.31, per the kiarina/MeanVC2-ONNX README), so a
-    // new ORT version must be re-listened to before adopting.
+    // published 2026-11-14). Do NOT float this version: the kNN-VC int8
+    // graphs were verified against 1.32.0 in the Dec 2026 PC listening
+    // test (ORT 1.32.0 CPU), and int8 numerics shift between ORT
+    // versions, so a new ORT version must be re-listened to before
+    // adopting.
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
