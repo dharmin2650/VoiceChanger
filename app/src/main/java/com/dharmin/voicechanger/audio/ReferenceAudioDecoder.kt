@@ -11,17 +11,18 @@ import java.nio.ByteOrder
 
 /**
  * Decodes a reference audio clip (.opus / .m4a / .mp3 / .wav — anything
- * MediaExtractor understands) to 16 kHz mono floats for the speaker
- * encoder.
+ * MediaExtractor understands) to 16 kHz mono floats for the kNN-VC
+ * reference bank.
  *
- * MeanVC2's speaker encoder is validated on 3–20 s references, so only
- * the first [MAX_REFERENCE_SECONDS] seconds are kept. The user's female
- * clip is a 34.5 s WhatsApp voice note (Opus, mono, 48 kHz); the first
- * ~20 s of it is what becomes the Female target voice.
+ * kNN-VC matches against the reference's WavLM features directly, and
+ * a longer reference matches better (quality keeps improving up to
+ * ~5 minutes), so up to [MAX_REFERENCE_SECONDS] seconds are kept. The
+ * user's female clips are 34.5 s and 59.5 s WhatsApp voice notes (Opus,
+ * mono, 48 kHz); both fit comfortably inside the cap.
  */
 object ReferenceAudioDecoder {
 
-    const val MAX_REFERENCE_SECONDS = 20
+    const val MAX_REFERENCE_SECONDS = 120
     private const val MAX_SOURCE_SAMPLES = 48_000 * MAX_REFERENCE_SECONDS
 
     /** Decode [uri] (e.g. a file picked with the system picker). */
@@ -127,8 +128,9 @@ object ReferenceAudioDecoder {
         val mono = downmixToMono(collected.toArray(), channels)
         val capped = if (mono.size > maxMonoSamples) mono.copyOf(maxMonoSamples) else mono
         val floats = FloatArray(capped.size) { capped[it] / 32768f }
-        // Cap the 16 kHz output at 20 s (copyOf pads with silence when the
-        // array is shorter, so only copy when actually over the cap).
+        // Cap the 16 kHz output at MAX_REFERENCE_SECONDS (copyOf pads
+        // with silence when the array is shorter, so only copy when
+        // actually over the cap).
         val resampled = WavFile.resampleTo16k(floats, sampleRate)
         val maxOut = WavFile.SAMPLE_RATE * MAX_REFERENCE_SECONDS
         return if (resampled.size > maxOut) resampled.copyOf(maxOut) else resampled
