@@ -1,12 +1,13 @@
 package com.dharmin.voicechanger.engine
 
 /**
- * Pinned kNN-VC model files from voiceclonnx/knn-vc on Hugging Face.
+ * Pinned kNN-VC model files: WavLM from voiceclonnx/knn-vc on Hugging Face,
+ * vocoder from this repo's own GitHub Release.
  *
- * Pinned revision 8a57475cf4cf6ef9322fab6efc6954daf3d6d9e7 (repo HEAD at
+ * WavLM pinned revision 8a57475cf4cf6ef9322fab6efc6954daf3d6d9e7 (repo HEAD at
  * 2026-12-03, verified via the Hugging Face API the same day: the file
- * sizes below match the API exactly, and the sha256 values are the
- * hashes of the files downloaded at that revision). Download URLs are
+ * size below matches the API exactly, and the sha256 is the hash of the
+ * file downloaded at that revision). Download URL is
  * https://huggingface.co/voiceclonnx/knn-vc/resolve/<revision>/<name> —
  * never an unpinned `main` link, so a later repo change cannot silently
  * swap the weights under the app.
@@ -19,17 +20,21 @@ package com.dharmin.voicechanger.engine
  * listening test proved it on Gujarati (median F0 106 -> 182 Hz,
  * energy contour r = 0.899, judged good by the user).
  *
- * THE VOCODER DEFECT: the stock `hifigan_knnvc_q8.onnx` export builds
- * the generator with upsample strides (8, 8, 2, 2) = 256x, but the
- * checkpoint was trained with upstream (10, 8, 2, 2) = 320x, hop 320.
- * Shipping the stock file makes output 1.25x fast and chipmunk-pitched
- * (verified). The app therefore downloads the stock file, verifies its
- * sha256, and [VocoderPatch] repairs it in place to
- * `hifigan_knnvc_q8_fixed320.onnx` (first ConvTranspose stride 8 -> 10,
- * pads [6, 6] -> [5, 5]); the repaired file's sha256 is verified before
- * it is kept. [KnnVcEngine] also runs a 100-frame shape check at load
- * time (32,000 samples out) as a final guard. The stock file is deleted
- * after patching — only the repaired file is ever loaded.
+ * THE VOCODER (Dec 8, 2026): the stock `hifigan_knnvc_q8.onnx` export
+ * builds the generator with upsample strides (8, 8, 2, 2) = 256x, but
+ * the checkpoint was trained with upstream (10, 8, 2, 2) = 320x, hop
+ * 320 — shipping it makes output 1.25x fast and chipmunk-pitched. The
+ * app used to download the stock file and repair it in place with a
+ * protobuf patch (VocoderPatch, deleted with this change). It now
+ * downloads the fine-tuned 15,000-step vocoder instead: fine-tuned on
+ * Hindi/Gujarati + English WavLM features on Kaggle (Dec 4-6, 2026),
+ * exported to fp32 ONNX at the trained 320x geometry, verified 100
+ * frames -> 32,000 samples. Hosted as a GitHub Release asset on this
+ * repo (tag `vocoder-15k`) because the GitHub API used here cannot push
+ * binaries and model binaries are never committed. The user judged the
+ * fine-tuned vocoder better on her voice; the conversion itself is
+ * still imperfect. [KnnVcEngine] still runs a 100-frame shape check at
+ * load time (32,000 samples out) as a final guard.
  */
 object ModelFiles {
 
@@ -43,10 +48,10 @@ object ModelFiles {
         val name: String,
         val sizeBytes: Long,
         val sha256: String,
-        /** When set, this file is downloaded first and patched into [name]. */
-        val stock: ModelFile? = null
+        /** Full download URL; when null the Hugging Face [BASE_URL] is used. */
+        val fullUrl: String? = null
     ) {
-        val url: String get() = BASE_URL + name
+        val url: String get() = fullUrl ?: BASE_URL + name
     }
 
     // WavLM-Large layer-6 feature extractor, int8. Runs once per
@@ -57,26 +62,22 @@ object ModelFiles {
         "b16c392b7402ca3065970a580bbda9ef5e29221c0ddc1267720e1f1e20a55a5f"
     )
 
-    // Stock HiFi-GAN export (256x — BROKEN, see above). Downloaded only
-    // to be patched; never loaded by the engine.
-    val HIFIGAN_Q8_STOCK = ModelFile(
-        "hifigan_knnvc_q8.onnx", 26_276_028,
-        "93fe768fd462739ff3bc956245664a3bb038eb450317284abab4af0795ce7e43"
+    // Fine-tuned HiFi-GAN (fp32, 320x) — the file the engine loads.
+    // Fine-tuned from the stock kNN-VC checkpoint on Hindi/Gujarati +
+    // English WavLM features (15,000 steps, Kaggle Dec 2026) and
+    // exported at the trained 320x geometry, so no patch is needed:
+    // download, verify sha256, use as-is. Hosted as a GitHub Release
+    // asset (tag `vocoder-15k`) — see the file header. The user judged
+    // it better than the stock vocoder on her voice.
+    val HIFIGAN_FINETUNED = ModelFile(
+        "hifigan_knnvc_finetuned_15k_320x.onnx", 66_137_561,
+        "0536f47ce0e52abbd17080863d35b9e3bc9d3e5025e0b461d332705f0874f450",
+        fullUrl = "https://github.com/dharmin2650/VoiceChanger/releases/download/vocoder-15k/hifigan_knnvc_finetuned_15k_320x.onnx"
     )
 
-    // Repaired HiFi-GAN (320x) — the file the engine loads. Same byte
-    // length as the stock file: the patch rewrites three varint bytes
-    // in place. sha256 verified against the repair done with the `onnx`
-    // library in the sandbox (byte-identical result).
-    val HIFIGAN_FIXED = ModelFile(
-        "hifigan_knnvc_q8_fixed320.onnx", 26_276_028,
-        "3c7f8423fd99ee2b7673601a6d0ed3cf301be6d07895aaede6481baf8f9dbf17",
-        stock = HIFIGAN_Q8_STOCK
-    )
+    val ALL: List<ModelFile> = listOf(WAVLM_Q8, HIFIGAN_FINETUNED)
 
-    val ALL: List<ModelFile> = listOf(WAVLM_Q8, HIFIGAN_FIXED)
-
-    /** 128,485,008 bytes (~128 MB) — down from MeanVC2's ~461 MB. */
+    /** 168,346,541 bytes (~168 MB) — WavLM ~102 MB + fine-tuned fp32 vocoder ~66 MB. */
     val TOTAL_BYTES: Long = ALL.sumOf { it.sizeBytes }
 
     // Built-in Female fallback reference: a public-domain LibriVox
