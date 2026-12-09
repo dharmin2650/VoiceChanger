@@ -13,16 +13,16 @@ import java.security.MessageDigest
 /**
  * Downloads the kNN-VC model files on first run.
  *
- * Rules: Wi-Fi only (the download is ~128 MB), progress reported per
+ * Rules: Wi-Fi only (the download is ~168 MB), progress reported per
  * file, every file verified against its sha256 from the pinned manifest
  * before it is kept. Model binaries are never committed to the repo —
  * they live in the app's private files directory.
  *
- * The HiFi-GAN vocoder needs one extra step: the stock export is broken
- * (256x upsampling instead of the trained 320x — see [ModelFiles] and
- * [VocoderPatch]), so it is downloaded, sha-verified, repaired in place
- * to `hifigan_knnvc_q8_fixed320.onnx`, and the repaired file's sha256 is
- * verified before it is kept. The stock file is deleted afterwards.
+ * The vocoder is the fine-tuned fp32 model from this repo's GitHub
+ * Release (tag `vocoder-15k`); it is already 320x, so it is downloaded
+ * and sha-verified like any other file — there is no patch step.
+ * (Before Dec 8, 2026 the app downloaded the broken 256x stock export
+ * and repaired it in place; the patch code was deleted with that flow.)
  *
  * A download interrupted mid-file (e.g. the SSL read error seen on
  * Wi-Fi in Dec 2026) does NOT restart from zero: the partial .tmp
@@ -54,23 +54,11 @@ class ModelDownloader(private val context: Context) {
      * exists at the expected size, otherwise its partial .tmp
      * download. A dest file at the wrong size counts as nothing —
      * it will be replaced, so counting it would push progress past
-     * 100%. For a patched file (the vocoder), a downloaded stock file
-     * or its partial .tmp also counts: the stock and repaired files
-     * are the same byte length, so those bytes map 1:1 onto the
-     * finished file.
+     * 100%.
      */
     private fun bytesOnDisk(spec: ModelFiles.ModelFile): Long {
         val dest = File(modelsDir, spec.name)
         if (dest.exists() && dest.length() == spec.sizeBytes) return dest.length()
-        val stock = spec.stock
-        if (stock != null) {
-            val stockFile = File(modelsDir, stock.name)
-            if (stockFile.exists() && stockFile.length() == stock.sizeBytes) {
-                return stockFile.length()
-            }
-            val stockTemp = File(modelsDir, stock.name + ".tmp")
-            if (stockTemp.exists()) return stockTemp.length()
-        }
         val temp = File(modelsDir, spec.name + ".tmp")
         return if (temp.exists()) temp.length() else 0L
     }
@@ -85,10 +73,6 @@ class ModelDownloader(private val context: Context) {
      * failure; within a call a failed file is retried from its partial
      * .tmp, and the partial is kept even if all retries fail, so the
      * next manual retry resumes from it. Call from Dispatchers.IO.
-     *
-     * A file with a [ModelFiles.ModelFile.stock] is downloaded as its
-     * stock file first and then patched into place (see
-     * [downloadVocoder]).
      */
     fun downloadAll(onProgress: (Long, Long, String) -> Unit) {
         // Seed with bytes already on disk (finished files plus partial
@@ -101,60 +85,11 @@ class ModelDownloader(private val context: Context) {
                 onProgress(done, ModelFiles.TOTAL_BYTES, spec.name)
                 continue
             }
-            val stock = spec.stock
-            if (stock != null) {
-                downloadVocoder(spec, stock) { chunk ->
-                    done += chunk
-                    onProgress(done, ModelFiles.TOTAL_BYTES, spec.name)
-                }
-            } else {
-                downloadFile(spec.url, dest, spec.sha256) { chunk ->
-                    done += chunk
-                    onProgress(done, ModelFiles.TOTAL_BYTES, spec.name)
-                }
+            downloadFile(spec.url, dest, spec.sha256) { chunk ->
+                done += chunk
+                onProgress(done, ModelFiles.TOTAL_BYTES, spec.name)
             }
         }
-    }
-
-    /**
-     * Download the stock vocoder, verify it, repair it with
-     * [VocoderPatch], verify the repaired file, and delete the stock
-     * file. [onBytes] reports the bytes written while downloading the
-     * stock file (same byte length as the repaired file, so progress
-     * accounting stays exact). A stock file already on disk at the
-     * expected size is not re-downloaded — it goes straight to the
-     * patch step.
-     */
-    private fun downloadVocoder(
-        spec: ModelFiles.ModelFile,
-        stock: ModelFiles.ModelFile,
-        onBytes: (Long) -> Unit
-    ) {
-        val stockFile = File(modelsDir, stock.name)
-        val fixedFile = File(modelsDir, spec.name)
-        if (!(stockFile.exists() && stockFile.length() == stock.sizeBytes)) {
-            downloadFile(stock.url, stockFile, stock.sha256, onBytes)
-        }
-        // The stock file may pre-date this run (downloaded but never
-        // patched), so verify it again before trusting it as patch input.
-        val stockSha = sha256Hex(stockFile)
-        if (!stockSha.equals(stock.sha256, ignoreCase = true)) {
-            stockFile.delete()
-            throw IllegalStateException(
-                "SHA-256 mismatch for ${stock.name}: " +
-                    "expected ${stock.sha256}, got $stockSha"
-            )
-        }
-        VocoderPatch.patchFile(stockFile, fixedFile)
-        val fixedSha = sha256Hex(fixedFile)
-        if (!fixedSha.equals(spec.sha256, ignoreCase = true)) {
-            fixedFile.delete()
-            throw IllegalStateException(
-                "SHA-256 mismatch for repaired vocoder ${spec.name}: " +
-                    "expected ${spec.sha256}, got $fixedSha"
-            )
-        }
-        stockFile.delete()
     }
 
     /**
@@ -179,6 +114,28 @@ class ModelDownloader(private val context: Context) {
         }
         // The old speaker directory is empty once its file is gone.
         File(modelsDir, "speaker").delete()
+    }
+
+    /**
+     * Delete the pre-fine-tune stock vocoder files left over from before
+     * the Dec 8, 2026 swap (~52 MB): the stock 256x export and the
+     * patched 320x file. The engine now loads only the fine-tuned
+     * vocoder (`ModelFiles.HIFIGAN_FINETUNED`), so these can never be
+     * reused — keeping them would only waste space. Safe to call
+     * repeatedly; missing files are ignored. Call before checking
+     * whether models are present, so a phone that already downloaded
+     * the stock vocoder fetches the fine-tuned one instead of
+     * reporting the models as present.
+     */
+    fun deleteLegacyVocoderFiles() {
+        val legacy = listOf(
+            "hifigan_knnvc_q8.onnx",
+            "hifigan_knnvc_q8_fixed320.onnx"
+        )
+        for (name in legacy) {
+            File(modelsDir, name).delete()
+            File(modelsDir, "$name.tmp").delete()
+        }
     }
 
     /**
