@@ -106,6 +106,11 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
             // Drop the dead MeanVC2 files (~461 MB) left over from before
             // the kNN-VC swap, before deciding what still needs downloading.
             downloader.deleteLegacyMeanVc2Files()
+            // Drop the pre-fine-tune stock vocoder files (~52 MB): the
+            // engine now loads only the fine-tuned vocoder, so a phone
+            // that already downloaded the stock one must fetch the new
+            // file instead of reporting the models as present.
+            downloader.deleteLegacyVocoderFiles()
             val present = downloader.allModelsPresent()
             _uiState.update {
                 it.copy(
@@ -125,7 +130,7 @@ class VoiceChangerViewModel(application: Application) : AndroidViewModel(applica
             _uiState.update {
                 it.copy(
                     modelsState = ModelsState.NeedsWifi,
-                    status = "Connect to Wi-Fi to download the models (~128 MB)."
+                    status = "Connect to Wi-Fi to download the models (~168 MB)."
                 )
             }
             return
