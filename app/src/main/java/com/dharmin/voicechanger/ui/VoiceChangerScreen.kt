@@ -85,13 +85,13 @@ fun VoiceChangerScreen(
                             )
                         }
                         ModelsState.NotDownloaded -> {
-                            Text("Models not downloaded yet (~128 MB, Wi-Fi only).")
+                            Text("Models not downloaded yet (~168 MB, Wi-Fi only).")
                             Button(onClick = { viewModel.downloadModels() }) {
                                 Text("Download models")
                             }
                         }
                         ModelsState.NeedsWifi -> {
-                            Text("Connect to Wi-Fi to download the models (~128 MB).")
+                            Text("Connect to Wi-Fi to download the models (~168 MB).")
                             Button(onClick = { viewModel.downloadModels() }) {
                                 Text("Retry download")
                             }
