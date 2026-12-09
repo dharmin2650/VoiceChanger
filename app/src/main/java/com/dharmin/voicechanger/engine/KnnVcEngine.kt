@@ -26,8 +26,9 @@ import kotlin.math.sqrt
  * - kNN per source frame: cosine distance, k=4, mean of the RAW matched
  *   reference vectors (upstream — NOT L2, which the voiceclonnx adapter
  *   uses instead and which the prematched vocoder was not trained with).
- * - Vocode with the repaired HiFi-GAN (`hifigan_knnvc_q8_fixed320.onnx`,
- *   input `features` [1, 1024, T], output `waveform` [1, 1, T*320]).
+ * - Vocode with the fine-tuned HiFi-GAN
+ *   (`hifigan_knnvc_finetuned_15k_320x.onnx`, input `features`
+ *   [1, 1024, T], output `waveform` [1, 1, T*320]).
  * - Level the output to -18 dBFS RMS with a 0.99 peak cap (the test
  *   approximates upstream's -16 LUFS normalisation this way).
  *
@@ -40,10 +41,10 @@ import kotlin.math.sqrt
  * convert -> play/share.
  *
  * The vocoder geometry is verified at load time: 100 zero frames must
- * vocode to exactly 32,000 samples (320x). The stock voiceclonnx export
- * is 256x (25,600) and would make output 1.25x fast and chipmunk-pitched;
- * [VocoderPatch] repairs it at download time, and this check makes sure
- * the repair actually took.
+ * vocode to exactly 32,000 samples (320x). The fine-tuned vocoder is
+ * exported at the trained 320x geometry, so no repair is needed; this
+ * check makes sure the file on disk is the one this engine was written
+ * for.
  *
  * ORT sessions are not thread-safe, so every session call runs under
  * one lock — reference-bank building and conversion serialise on it.
@@ -104,17 +105,17 @@ class KnnVcEngine(private val modelsDir: File) {
         if (wavlmSession != null) return
         wavlmSession = newOrtSession(env, File(modelsDir, ModelFiles.WAVLM_Q8.name), ORT_THREADS)
         hifiganSession = newOrtSession(
-            env, File(modelsDir, ModelFiles.HIFIGAN_FIXED.name), ORT_THREADS
+            env, File(modelsDir, ModelFiles.HIFIGAN_FINETUNED.name), ORT_THREADS
         )
         verifyGeometryLocked()
     }
 
     /**
-     * Geometry self-check, run once per load: the repaired vocoder must
+     * Geometry self-check, run once per load: the fine-tuned vocoder must
      * turn 100 frames into exactly 32,000 samples (320x), and WavLM must
      * turn 16,000 samples into exactly 49 frames. Throws when a model
-     * file is not the one this engine was written for — a bad vocoder
-     * patch or a swapped model can never silently reach a conversion.
+     * file is not the one this engine was written for — a corrupt
+     * download or a swapped model can never silently reach a conversion.
      */
     private fun verifyGeometryLocked() {
         val hifigan = requireNotNull(hifiganSession) { "Engine not loaded" }
@@ -124,7 +125,7 @@ class KnnVcEngine(private val modelsDir: File) {
                 val shape = tensorShape(result.get(0) as OnnxTensor)
                 require(shape.size == 3 && shape[2] == 32_000L) {
                     "HiFi-GAN geometry wrong: 100 frames -> ${shape.getOrNull(2)} " +
-                        "samples, expected 32000 — is the 320x vocoder repair applied?"
+                        "samples, expected 32000 — is the fine-tuned 320x vocoder installed?"
                 }
             }
         } finally {
